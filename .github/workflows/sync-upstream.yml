@@ -64,11 +64,12 @@ jobs:
           # died, and every later run would then report "already up to date" and skip
           # the rebuild -- freezing the deployed image indefinitely. So retry the
           # build after a failure even when there is nothing new to merge.
-          # Omit `--branch main` from the API query: GitHub's branch filter
-          # silently drops `workflow_dispatch` runs even when headBranch == main.
+          # Omit `--status` and `--branch` from the API query: GitHub's
+          # filtered workflow-runs index can drop recent `workflow_dispatch`
+          # runs; filter client-side from the primary runs list instead.
           PREV="$(gh run list --workflow sync-upstream.yml \
-            --status completed --limit 10 --json headBranch,conclusion \
-            --jq '[.[] | select(.headBranch == "main")][0].conclusion // "unknown"' \
+            --limit 10 --json headBranch,status,conclusion \
+            --jq '[.[] | select(.status == "completed" and .headBranch == "main")][0].conclusion // "unknown"' \
             2>/dev/null || echo unknown)"
           # Any non-success conclusion can leave a merge on main whose image was
           # never built, so match all of them -- checking only "failure" would let
