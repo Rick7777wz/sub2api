@@ -41,10 +41,15 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 9
+      - name: Resolve Node.js version from Dockerfile
+        id: nodever
+        run: |
+          ver="$(awk -F'[=:-]' '/^ARG NODE_IMAGE=node:/ {print $3; exit}' Dockerfile)"
+          echo "version=${ver:-24}" >> "$GITHUB_OUTPUT"
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '20'
+          node-version: ${{ steps.nodever.outputs.version }}
           cache: 'pnpm'
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Install dependencies

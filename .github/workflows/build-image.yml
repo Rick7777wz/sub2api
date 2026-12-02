@@ -21,16 +21,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ inputs.ref != '' && inputs.ref || github.ref }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -41,22 +41,35 @@ jobs:
       # The official Go images set GOTOOLCHAIN=local, so the build then dies with
       # "go.mod requires go >= X (running Y)". Derive the builder image from go.mod
       # and keep only major.minor so the newest matching patch is always used.
-      - name: Resolve Go builder image from go.mod
-        id: goimage
+      # Also read the actual checked-out HEAD SHA: when called from sync-upstream
+      # after pushing a merge commit, `github.sha` still points at the pre-merge commit.
+      - name: Resolve build inputs (HEAD SHA + Go builder image)
+        id: buildmeta
         run: |
           set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=7 HEAD)"
           want="$(awk '/^go [0-9]/ {print $2; exit}' backend/go.mod)"
           if [ -z "$want" ]; then
             echo "::error::could not read the go directive from backend/go.mod"
             exit 1
           fi
-          minor="$(printf '%s' "$want" | cut -d. -f1,2)"
-          echo "image=golang:${minor}-alpine" >> "$GITHUB_OUTPUT"
-          echo "go.mod wants go $want -> using golang:${minor}-alpine"
+          IFS=. read -r go_major go_minor _ <<< "$want"
+          if [ -z "$go_major" ] || [ -z "$go_minor" ]; then
+            echo "::error::unexpected go directive format in backend/go.mod: $want"
+            exit 1
+          fi
+          {
+            echo "sha=${sha}"
+            echo "short_sha=${short_sha}"
+            echo "golang_image=golang:${go_major}.${go_minor}-alpine"
+          } >> "$GITHUB_OUTPUT"
+          echo "building commit ${sha} (short ${short_sha})"
+          echo "go.mod wants go ${want} -> using golang:${go_major}.${go_minor}-alpine"
 
       - name: Compute image metadata (tags + labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -64,10 +77,12 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=short
+            type=raw,value=sha-${{ steps.buildmeta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.buildmeta.outputs.sha }}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -78,8 +93,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
-            COMMIT=${{ github.sha }}
-            GOLANG_IMAGE=${{ steps.goimage.outputs.image }}
+            COMMIT=${{ steps.buildmeta.outputs.sha }}
+            GOLANG_IMAGE=${{ steps.buildmeta.outputs.golang_image }}
             GOPROXY=https://proxy.golang.org,direct
             GOSUMDB=sum.golang.org
 

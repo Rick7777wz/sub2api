@@ -34,10 +34,16 @@ git fetch --tags --prune upstream
 
 # 2. Resolve which upstream ref to merge.
 if [ -z "$TARGET_REF" ]; then
-  TARGET_REF="$(git ls-remote --tags --sort=-v:refname upstream 'v*' \
-    | awk -F/ '{print $3}' | grep -v '\^{}' | head -n1 || true)"
+  TAGS="$(git ls-remote --tags --refs --sort=-v:refname upstream 'v*')"
+  while IFS= read -r line; do
+    tag="${line#*refs/tags/}"
+    if [[ "$tag" != "$line" && "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      TARGET_REF="$tag"
+      break
+    fi
+  done <<< "$TAGS"
   if [ -z "$TARGET_REF" ]; then
-    echo "[warn] no version tag found, falling back to upstream/main"
+    echo "[warn] no stable version tag found, falling back to upstream/main"
     TARGET_REF="upstream/main"
   fi
 fi

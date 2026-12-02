@@ -18,6 +18,12 @@ on:
     # because scheduled runs are most likely to be delayed at :00.
     - cron: "40 18 * * *"
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Rebuild and push the GHCR image even if already up to date"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,7 +44,7 @@ jobs:
       changed: ${{ steps.merge.outputs.changed }}
     steps:
       - name: Checkout fork (main)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
@@ -48,6 +54,7 @@ jobs:
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -69,20 +76,60 @@ jobs:
           case "$PREV" in
             failure|cancelled|timed_out|startup_failure) RETRY=true ;;
           esac
-          echo "previous completed run: $PREV (retry build: $RETRY)"
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            RETRY=true
+          fi
+          echo "previous completed run: $PREV (retry build: $RETRY, force: $FORCE_REBUILD)"
 
           UPSTREAM="https://github.com/Wei-Shaw/sub2api.git"
-          LATEST="$(git ls-remote --tags --refs --sort=-v:refname "$UPSTREAM" 'v*' \
-            | head -n1 | awk -F/ '{print $NF}')"
+
+          # Read the entire tag listing without piping to an early-exit command
+          # like `head -n1`. Under `set -o pipefail`, once `git ls-remote` output
+          # exceeds glibc's 4096-byte pipe stdio buffer (crossed at tag #69),
+          # `head -n1` closes the pipe before git finishes flushing and kills git
+          # with SIGPIPE (exit 141). Retry transient network errors and restrict
+          # to stable vX.Y.Z tags so prerelease tags (e.g. -rc1) are skipped.
+          TAGS=""
+          for attempt in 1 2 3; do
+            if TAGS="$(git ls-remote --tags --refs --sort=-v:refname "$UPSTREAM" 'v*')"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::git ls-remote $UPSTREAM failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::git ls-remote failed (attempt $attempt/3), retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
+
+          LATEST=""
+          while IFS= read -r line; do
+            tag="${line#*refs/tags/}"
+            if [[ "$tag" != "$line" && "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              LATEST="$tag"
+              break
+            fi
+          done <<< "$TAGS"
+
           if [ -z "$LATEST" ]; then
-            echo "no upstream tag found; skipping merge"
+            echo "no stable upstream tag found; skipping merge"
             echo "changed=$RETRY" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "latest upstream tag: $LATEST"
 
           git remote add upstream "$UPSTREAM" 2>/dev/null || true
-          git fetch upstream tag "$LATEST" --no-tags
+          for attempt in 1 2 3; do
+            if git fetch upstream tag "$LATEST" --no-tags; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::git fetch upstream tag $LATEST failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::git fetch failed (attempt $attempt/3), retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
 
           BEFORE="$(git rev-parse HEAD)"
 
@@ -100,10 +147,11 @@ jobs:
               git merge --abort || true
               exit 1
             fi
-            for f in $UNMERGED; do
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
               git checkout --ours -- "$f" 2>/dev/null && git add -- "$f" \
                 || git rm -q --ignore-unmatch -- "$f"
-            done
+            done <<< "$UNMERGED"
             git commit --no-edit
           fi
 
@@ -114,13 +162,19 @@ jobs:
             exit 0
           fi
 
+          # Replace the entire .github/workflows tree atomically from $BEFORE so
+          # upstream workflow additions, renames (which `--diff-filter=A` misses),
+          # deletions, or edits can never leak into the push.
           if ! git diff --quiet "$BEFORE" HEAD -- .github/workflows/; then
             echo "pinning .github/workflows/ back to the fork version"
+            git rm -rfq --ignore-unmatch -- .github/workflows
             git checkout "$BEFORE" -- .github/workflows
-            for f in $(git diff --name-only --diff-filter=A "$BEFORE" HEAD -- .github/workflows/); do
-              git rm -q --ignore-unmatch -- "$f"
-            done
-            git commit --amend --no-edit
+            git commit --amend --no-edit --allow-empty
+          fi
+
+          if ! git diff --quiet "$BEFORE" HEAD -- .github/workflows/; then
+            echo "::error::.github/workflows/ still differs from $BEFORE; refusing to push"
+            exit 1
           fi
 
           git push origin main
