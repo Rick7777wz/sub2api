@@ -25,16 +25,7 @@ import (
 var (
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
-	// ErrUpdatesDisabled guards the in-app self-updater on this customized fork.
-	// Downloading and swapping in the official upstream binary would silently
-	// revert the local Claude OAuth modifications compiled into this image, so
-	// in-app update/rollback is refused. Update by pulling the rebuilt image.
-	ErrUpdatesDisabled = infraerrors.Forbidden("UPDATES_DISABLED", "in-app update/rollback is disabled in this deployment; update by pulling the Docker image")
 )
-
-// inAppUpdatesDisabled turns off the in-app self-updater/rollback. Kept as a
-// var (not const) so the surrounding update code stays reachable/compiled.
-var inAppUpdatesDisabled = true
 
 const (
 	updateCacheKey = "update_check_cache"
@@ -172,9 +163,6 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
 // PerformUpdate downloads and applies the update
 // Uses atomic file replacement pattern for safe in-place updates
 func (s *UpdateService) PerformUpdate(ctx context.Context) error {
-	if inAppUpdatesDisabled {
-		return ErrUpdatesDisabled
-	}
 	info, err := s.CheckUpdate(ctx, true)
 	if err != nil {
 		return err
@@ -293,9 +281,6 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 
 // Rollback restores the previous version
 func (s *UpdateService) Rollback() error {
-	if inAppUpdatesDisabled {
-		return ErrUpdatesDisabled
-	}
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
@@ -342,9 +327,6 @@ func (s *UpdateService) ListRollbackVersions(ctx context.Context) ([]RollbackVer
 // The target must be one of the versions returned by ListRollbackVersions;
 // anything else (including the current version) is rejected.
 func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) error {
-	if inAppUpdatesDisabled {
-		return ErrUpdatesDisabled
-	}
 	target := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if target == "" {
 		return ErrRollbackVersionNotAllowed
